@@ -1,0 +1,161 @@
+---
+title: Dienstkonfiguration
+description: Referenz der Core- und dienstspezifischen YAML-Felder in API-Version v1.
+---
+
+Beelzebub liest eine Core-YAML-Datei sowie entweder ein Verzeichnis mit Dienst-YAML-Dateien oder das JSON-Array aus `BEELZEBUB_SERVICES_CONFIG`. Unbekannte Schlüssel in Diensten werden abgelehnt. Umgebungsvariablen überschreiben nach dem YAML-Parsing nicht leere Core-Werte.
+
+## Core-Konfiguration [#core-configuration]
+
+Alle Core-Einstellungen sind unterhalb von `core` verschachtelt.
+
+| YAML-Pfad | Typ | Standard im Repository | Zweck |
+| --- | --- | --- | --- |
+| `logging.debug` | Boolean | `false` | Runtime-Logging auf Debug-Ebene aktivieren |
+| `logging.debugReportCaller` | Boolean | `false` | Den aufrufenden Quellcode-Ort zu Log-Einträgen hinzufügen |
+| `logging.logDisableTimestamp` | Boolean | `true` | Zeitstempel aus der Log-Ausgabe entfernen |
+| `logging.logsPath` | String | `./logs` | Verzeichnis für Log-Dateien |
+| `tracings.rabbit-mq.enabled` | Boolean | `false` | Tracing-Events an RabbitMQ veröffentlichen |
+| `tracings.rabbit-mq.uri` | String | leer | AMQP-Verbindungs-URI |
+| `prometheus.enabled` | Boolean | `false` | Den Metrik-Listener starten; bei false oder fehlendem Wert wird kein Metrik-Port gebunden |
+| `prometheus.path` | String | `/metrics` | HTTP-Pfad für Metriken, wenn aktiviert |
+| `prometheus.port` | String | `:2112` | Listen-Adresse für Metriken |
+| `beelzebub-cloud.enabled` | Boolean | `false` | Reporting an Beelzebub Cloud aktivieren |
+| `beelzebub-cloud.uri` | String | leer | Cloud-Endpunkt |
+| `beelzebub-cloud.auth-token` | String | leer | Cloud-Zugangsdaten; bevorzugen Sie ein Secret aus der Umgebung |
+| `beelzebub-cloud.pollingIntervalSeconds` | Integer | `15` | Sekunden zwischen Abfragen der Cloud-Konfiguration; Werte kleiner oder gleich null verwenden den Standardwert |
+| `mcp-deploy.enabled` | Boolean | `false` | Das nur für Betreiber bestimmte MCP-Tool `beelzebub:deploy` aktivieren; erfordert `mcp-deploy.auth-token` |
+| `mcp-deploy.auth-token` | String | leer | Token, das jeder `beelzebub:deploy`-Aufruf als `auth_token` senden muss; bevorzugen Sie ein Secret aus der Umgebung |
+
+### Runtime-Deploy-Tool [#runtime-deploy-tool]
+
+`beelzebub:deploy` startet einen neuen Dienst aus einer YAML-Konfiguration, ohne die Runtime neu zu starten. Es ist eine Funktion für Betreiber: Wer es aufrufen kann, kann Listener auf dem Host öffnen. Es ist standardmäßig deaktiviert und in den mitgelieferten Decoys nie deklariert.
+
+Um es zu verwenden, setzen Sie `core.mcp-deploy.enabled: true` und ein langes, zufälliges `auth-token` (oder `BEELZEBUB_MCP_DEPLOY_ENABLED` / `BEELZEBUB_MCP_DEPLOY_AUTH_TOKEN`) und deklarieren Sie das Tool dann nur auf einem MCP-Dienst, der an eine Management-Adresse gebunden ist, niemals auf einem aus dem Internet erreichbaren Decoy:
+
+```yaml
+protocol: "mcp"
+address: "127.0.0.1:8001"
+description: "Beelzebub management"
+tools:
+  - name: "beelzebub:deploy"
+    description: "Deploy a honeypot service at runtime"
+    params:
+      - name: "config_yaml"
+        description: "Full service configuration in YAML"
+      - name: "auth_token"
+        description: "Deploy token"
+```
+
+Ein Aufruf ohne das richtige `auth_token` erhält wie jedes Decoy-Tool den `handler` des Tools, und das Token wird in Traces unkenntlich gemacht. Bereitgestellte Dienste müssen eine IP-Adresse (oder einen leeren Host) und einen Port von 1 bis 65535 verwenden, dürfen weder eine bereits belegte Adresse noch den Prometheus-Port wiederverwenden (ein Wildcard-Host wie `:8080` umfasst jede Schnittstelle auf diesem Port) und dürfen `plugin.host` nicht setzen.
+
+## Dienstfelder [#service-fields]
+
+| Feld | Typ | Erforderlich | Hinweise |
+| --- | --- | --- | --- |
+| `apiVersion` | String | ja | Muss `v1` sein |
+| `protocol` | String | ja | `http`, `ssh`, `tcp`, `telnet` oder `mcp` |
+| `address` | String | ja | `host:port`, `:port`, IPv6 in eckigen Klammern oder ein Unix-Socket-Pfad |
+| `description` | String | nein | Menschenlesbare Bezeichnung des Dienstes |
+| `commands` | Command-Array | je nach Protokoll | Geordnete Match-Regeln; maximal 1.000 |
+| `fallbackCommand` | Command | nein | Antwort auf nicht gematchte Eingaben |
+| `tools` | Tool-Array | nur MCP | MCP-Tool-Definitionen; maximal 1.000 |
+| `serverName` | String | nein | Hostname oder Produktname, der Clients angezeigt wird |
+| `serverVersion` | String | nein | Banner-/Versionsstring des Protokolls |
+| `banner` | String | nein | Initiale TCP-Daten oder HTTP-Begrüßungsinhalt |
+| `deadlineTimeoutSeconds` | Integer | nein | Verbindungs-Deadline für SSH, TCP und Telnet; die Bedeutung von null unterscheidet sich je nach Protokoll |
+| `maxHistory` | Integer | nein | Pro Dienst und Quelle aufbewahrte TCP-Verlaufseinträge; `0` verwendet 20; maximal 1.000 |
+| `wireEncoding` | String | nur TCP | `utf8` oder `latin1`; Latin-1 bildet einen Codepoint auf ein Byte ab und erfordert Framing |
+| `framing` | Framing-Objekt | binäres TCP | Initiale Grenze der Anwendungsnachrichten für den TCP-Stream |
+| `wirePlugins` | String-Array | nur TCP | Bis zu 32 registrierte Wire-Plugin-Namen, ausgeführt in der Reihenfolge ihrer Deklaration |
+| `passwordRegex` | String | SSH/Telnet | Regulärer Go-Ausdruck, mit dem Zugangsdaten akzeptiert werden |
+| `trustedProxies` | String-Array | nein | IPs oder CIDRs von HTTP-Proxys, die weitergeleitete Adressen liefern dürfen |
+| `tlsCertPath` | String | als Paar | Zertifikatspfad; erfordert `tlsKeyPath` |
+| `tlsKeyPath` | String | als Paar | Pfad zum privaten Schlüssel; erfordert `tlsCertPath` |
+| `plugin` | Objekt | plugin-abhängig | Gemeinsame Einstellungen für LLM, Validierung und Rate-Limit |
+
+## Commands und Fallbacks [#commands-and-fallbacks]
+
+Commands verwenden `regex`, um Eingaben zu matchen, und können einen statischen `handler` zurückgeben oder ein benanntes `plugin` aufrufen. Das erste passende Command gewinnt.
+
+| Feld | Typ | Zweck |
+| --- | --- | --- |
+| `regex` | String | Regulärer Go-Ausdruck; für Einträge in `commands` erforderlich |
+| `handler` | String | Statischer Antwort-Body |
+| `plugin` | String | Name eines integrierten oder einkompilierten Plugins |
+| `name` | String | Optionaler Anzeigename |
+| `severity` | String | Optional: `low`, `medium` oder `high`, kleingeschrieben; wird in jedes Event übernommen, das dieses Command erkennt |
+| `methods` | String-Array | HTTP-Methoden; Duplikate und leere Werte werden abgelehnt |
+| `headers` | String-Array | HTTP-Antwort-Header im Format `Name: value` |
+| `statusCode` | Integer | HTTP-Status von 100 bis 599 |
+| `closeAfter` | Boolean | TCP: die Verbindung nach dem Schreiben dieser Antwort schließen |
+| `tlsUpgrade` | Boolean | TCP: nach dem Schreiben dieser Antwort ein serverseitiges TLS-Upgrade durchführen |
+| `tlsFraming` | Framing-Objekt | TCP: Framing, das nach einem erfolgreichen TLS-Upgrade verwendet wird; erfordert `tlsUpgrade` |
+| `nextFraming` | Framing-Objekt | TCP: das Framing nach diesem Exchange ersetzen und dabei per Pipelining gesendete Bytes beibehalten |
+| `binaryOutput` | Boolean | Die Ausgabe eines TCP-Command-Plugins wird über Latin-1 auf Rohbytes abgebildet |
+| `patches` | Patch-Array | Transformationen der TCP-Antwort, die vor den Wire-Plugins angewendet werden |
+
+`fallbackCommand` hat dieselbe Struktur, seine Regex ist jedoch optional, da es gewählt wird, wenn kein früheres Command passt. Ein Command ohne Handler und ohne Plugin wird mit einer Qualitätswarnung akzeptiert.
+
+`severity` klassifiziert die Interaktionen, die eine Regel erfasst, damit Events nachgelagert sortiert und gefiltert werden können. Der Wert wird bei HTTP-, SSH-, Telnet- und TCP-Commands sowie beim HTTP-`fallbackCommand` in das Feld `Severity` des Events übernommen. Events aus Eingaben, auf die kein Command passt, aus HTTP-Requests, die mit `405 Method Not Allowed` abgelehnt werden, sowie aus Sitzungsbeginn und -ende tragen keine Severity. Ohne das Feld bleiben die Events einer Regel unklassifiziert; jeder andere Wert als `low`, `medium` oder `high` lässt die Validierung fehlschlagen.
+
+```yaml
+commands:
+  - regex: "^/wp-admin(/.*)?$"
+    handler: "Forbidden"
+    statusCode: 403
+    name: "wordpress-admin"
+    severity: "medium"
+  - regex: "^/\\.env$"
+    handler: "APP_KEY=base64:..."
+    name: "env-file"
+    severity: "high"
+fallbackCommand:
+  handler: "Not Found"
+  statusCode: 404
+  severity: "low"
+```
+
+## Binary-TCP-Felder [#binary-tcp-fields]
+
+Das Framing arbeitet auf dem TCP-Bytestrom, noch vor dem Regex-Matching. Ein einzelner Frame ist auf 1 MiB begrenzt.
+
+| Framing-Feld | Typ | Verwendet von | Bedeutung |
+| --- | --- | --- | --- |
+| `mode` | String | alle | `length-prefix` (auch der leere Standardwert), `varint-length-prefix`, `ber` oder `fixed` |
+| `lengthOffset` | Integer | Längenmodi | Nullbasierter Byte-Offset des Längenfelds |
+| `lengthSize` | Integer | `length-prefix` | Feste Breite des Längenfelds von 1 bis 8 Bytes |
+| `headerSize` | Integer | `length-prefix` | Bytes, die addiert werden, wenn die kodierte Länge den Header nicht einschließt |
+| `bigEndian` | Boolean | `length-prefix` | Die Länge fester Breite in Big-Endian- statt in Little-Endian-Reihenfolge lesen |
+| `lengthIncludesHeader` | Boolean | `length-prefix` | Den kodierten Wert als Gesamtgröße des Frames behandeln |
+| `fixedSize` | Integer | `fixed` | Exakte Frame-Größe von 1 Byte bis 1 MiB |
+| `maxLengthBytes` | Integer | `varint-length-prefix` | Maximale Breite des Base-128-Längenfelds von 1 bis 8 Bytes |
+
+`ber` liest ein TLV der obersten Ebene mit definiter Länge und lehnt indefinite Längen ab. `varint-length-prefix` behandelt die Bytes vor `lengthOffset` und den vollständigen Varint als Header; der dekodierte Wert ist die Länge der darauf folgenden Payload.
+
+Generische Patches unterstützen `random`, das `offset` und eine positive `length` erfordert, sowie `filetime`, das an `offset` einen 8 Byte langen Windows-FILETIME-Wert in Little-Endian schreibt. Unbekannte Patch-Typen können von einem konfigurierten `WirePlugin` interpretiert werden.
+
+Ausführungsreihenfolge, Übergänge, TLS-Verhalten und vollständige Beispiele finden Sie auf der Seite zum [Binary-TCP-Framework](/protocols/binary-tcp).
+
+## MCP-Tools [#mcp-tools]
+
+MCP-Tools erfordern einen nicht leeren `name`. Sie können eine `description`, einen statischen `handler` und `params` enthalten, wobei jeder Parameter einen nicht leeren `name` erfordert und eine Beschreibung enthalten kann. Optionale `annotations` unterstützen `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint` und `openWorldHint`. MCP erfordert Tools und lässt keine Commands zu; die anderen Protokolle lassen keine Tools zu.
+
+## Plugin-Einstellungen [#plugin-settings]
+
+| Feld | Typ | Hinweise |
+| --- | --- | --- |
+| `llmProvider` | String | `openai` oder `ollama`; bei einem LLM-Command erforderlich |
+| `llmModel` | String | Nicht leerer Modellname, bei einem LLM-Command erforderlich |
+| `host` | String | Endpunkt des Providers, üblicherweise für Ollama verwendet |
+| `prompt` | String | Systemverhalten für generierte Antworten |
+| `openAISecretKey` | String | Kompatibilitätsfeld; verwenden Sie stattdessen `OPEN_AI_SECRET_KEY`. Ein Wert, der genau `${VAR}` lautet, wird aus der Umgebung gelesen, wenn `VAR` gleich `OPEN_AI_SECRET_KEY` ist oder auf `_API_KEY` endet, und hat Vorrang vor `OPEN_AI_SECRET_KEY`, wenn gesetzt; verwenden Sie bei einem benutzerdefinierten `host` die Variable dieses Providers, zum Beispiel `${OPENROUTER_API_KEY}` |
+| `inputValidationEnabled` / `outputValidationEnabled` | Boolean | Die jeweilige LLM-Sicherheitsprüfung aktivieren |
+| `inputValidationPrompt` / `outputValidationPrompt` | String | Prompt, den die jeweilige Sicherheitsprüfung verwendet |
+| `rateLimitEnabled` | Boolean | Request-Begrenzung pro Client aktivieren |
+| `rateLimitRequests` | Integer | Muss größer als null sein, wenn die Begrenzung aktiviert ist |
+| `rateLimitWindowSeconds` | Integer | Muss größer als null sein, wenn die Begrenzung aktiviert ist |
+
+`LLMHoneypot` erfordert LLM-Provider und Modell. `MazeHoneypot` ist auf HTTP beschränkt.
+
+Die maßgeblichen strukturellen Verträge stehen als [Runtime-Schemas](../schemas) zur Verfügung, und die feldübergreifenden Regeln sind unter [Konfigurationsvalidierung](../validation) beschrieben.

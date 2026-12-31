@@ -1,4 +1,3 @@
-// Package parser is responsible for parsing the configurations of the core and honeypot service
 package parser
 
 import (
@@ -11,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,7 +26,15 @@ type BeelzebubCoreConfigurations struct {
 		Tracings       Tracings       `yaml:"tracings"`
 		Prometheus     Prometheus     `yaml:"prometheus"`
 		BeelzebubCloud BeelzebubCloud `yaml:"beelzebub-cloud"`
+		MCPDeploy      MCPDeploy      `yaml:"mcp-deploy"`
 	}
+}
+
+// MCPDeploy controls the operator-only beelzebub:deploy MCP tool.
+// It is disabled by default; when enabled, every call must carry AuthToken.
+type MCPDeploy struct {
+	Enabled   bool   `yaml:"enabled"`
+	AuthToken string `yaml:"auth-token"`
 }
 
 // Logging is the struct that contains the configurations of the logging
@@ -43,17 +51,19 @@ type Tracings struct {
 }
 
 type BeelzebubCloud struct {
-	Enabled   bool   `yaml:"enabled"`
-	URI       string `yaml:"uri"`
-	AuthToken string `yaml:"auth-token"`
+	Enabled                bool   `yaml:"enabled"`
+	URI                    string `yaml:"uri"`
+	AuthToken              string `yaml:"auth-token"`
+	PollingIntervalSeconds int    `yaml:"pollingIntervalSeconds"`
 }
 type RabbitMQ struct {
 	Enabled bool   `yaml:"enabled"`
 	URI     string `yaml:"uri"`
 }
 type Prometheus struct {
-	Path string `yaml:"path"`
-	Port string `yaml:"port"`
+	Enabled bool   `yaml:"enabled"`
+	Path    string `yaml:"path"`
+	Port    string `yaml:"port"`
 }
 
 type Plugin struct {
@@ -179,6 +189,25 @@ type Command struct {
 	// BinaryOutput marks a plugin's output as raw (Latin-1 encoded) bytes rather
 	// than UTF-8 text, so it is written byte-for-byte like a static handler.
 	BinaryOutput bool `yaml:"binaryOutput" json:"binaryOutput,omitempty"`
+	// Severity classifies the interactions this command matches: one of the
+	// Severity* constants. It is optional; empty leaves the events unclassified.
+	Severity string `yaml:"severity" json:"severity,omitempty"`
+}
+
+// Severity levels a Command can assign to the interactions it matches.
+const (
+	SeverityLow    = "low"
+	SeverityMedium = "medium"
+	SeverityHigh   = "high"
+)
+
+// Severities lists the accepted Command severity values, lowest first.
+var Severities = []string{SeverityLow, SeverityMedium, SeverityHigh}
+
+// IsValidSeverity reports whether severity is empty (unclassified) or one of
+// Severities. Values are case-sensitive.
+func IsValidSeverity(severity string) bool {
+	return severity == "" || slices.Contains(Severities, severity)
 }
 
 // Tool is the struct that contains the configurations of the MCP Honeypot
@@ -247,6 +276,9 @@ func (bp configurationsParser) ReadConfigurationsCore() (*BeelzebubCoreConfigura
 	if err := applyEnvOverrides(beelzebubConfiguration); err != nil {
 		return nil, fmt.Errorf("environment configuration: %v", err)
 	}
+	if beelzebubConfiguration.Core.BeelzebubCloud.PollingIntervalSeconds <= 0 {
+		beelzebubConfiguration.Core.BeelzebubCloud.PollingIntervalSeconds = 15
+	}
 	return beelzebubConfiguration, nil
 }
 
@@ -256,8 +288,9 @@ func (bp configurationsParser) ReadConfigurationsCore() (*BeelzebubCoreConfigura
 //	BEELZEBUB_LOGGING_DEBUG, BEELZEBUB_LOGGING_DEBUG_REPORT_CALLER,
 //	BEELZEBUB_LOGGING_LOG_DISABLE_TIMESTAMP, BEELZEBUB_LOGGING_LOGS_PATH,
 //	BEELZEBUB_RABBITMQ_ENABLED, BEELZEBUB_RABBITMQ_URI,
-//	BEELZEBUB_PROMETHEUS_PATH, BEELZEBUB_PROMETHEUS_PORT,
-//	BEELZEBUB_CLOUD_ENABLED, BEELZEBUB_CLOUD_URI, BEELZEBUB_CLOUD_AUTH_TOKEN
+//	BEELZEBUB_PROMETHEUS_ENABLED, BEELZEBUB_PROMETHEUS_PATH, BEELZEBUB_PROMETHEUS_PORT,
+//	BEELZEBUB_CLOUD_ENABLED, BEELZEBUB_CLOUD_URI, BEELZEBUB_CLOUD_AUTH_TOKEN,
+//	BEELZEBUB_MCP_DEPLOY_ENABLED, BEELZEBUB_MCP_DEPLOY_AUTH_TOKEN
 func applyEnvOverrides(cfg *BeelzebubCoreConfigurations) error {
 	parse := func(name, value string) (bool, error) {
 		parsed, err := strconv.ParseBool(value)
@@ -300,6 +333,13 @@ func applyEnvOverrides(cfg *BeelzebubCoreConfigurations) error {
 	if v := os.Getenv("BEELZEBUB_RABBITMQ_URI"); v != "" {
 		cfg.Core.Tracings.RabbitMQ.URI = v
 	}
+	if v := os.Getenv("BEELZEBUB_PROMETHEUS_ENABLED"); v != "" {
+		parsed, err := parse("BEELZEBUB_PROMETHEUS_ENABLED", v)
+		if err != nil {
+			return err
+		}
+		cfg.Core.Prometheus.Enabled = parsed
+	}
 	if v := os.Getenv("BEELZEBUB_PROMETHEUS_PATH"); v != "" {
 		cfg.Core.Prometheus.Path = v
 	}
@@ -318,6 +358,16 @@ func applyEnvOverrides(cfg *BeelzebubCoreConfigurations) error {
 	}
 	if v := os.Getenv("BEELZEBUB_CLOUD_AUTH_TOKEN"); v != "" {
 		cfg.Core.BeelzebubCloud.AuthToken = v
+	}
+	if v := os.Getenv("BEELZEBUB_MCP_DEPLOY_ENABLED"); v != "" {
+		parsed, err := parse("BEELZEBUB_MCP_DEPLOY_ENABLED", v)
+		if err != nil {
+			return err
+		}
+		cfg.Core.MCPDeploy.Enabled = parsed
+	}
+	if v := os.Getenv("BEELZEBUB_MCP_DEPLOY_AUTH_TOKEN"); v != "" {
+		cfg.Core.MCPDeploy.AuthToken = v
 	}
 	return nil
 }
@@ -684,4 +734,29 @@ func gelAllFilesNameByDirName(dirName string) ([]string, error) {
 
 func readFileBytesByFilePath(filePath string) ([]byte, error) {
 	return os.ReadFile(filePath)
+}
+
+// envRefPattern matches a value that is exactly "${VAR}".
+var envRefPattern = regexp.MustCompile(`^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$`)
+
+// IsEnvRefSyntax reports whether value looks like a "${VAR}" reference,
+// whether or not VAR is allowed by EnvRef.
+func IsEnvRefSyntax(value string) bool {
+	return envRefPattern.MatchString(strings.TrimSpace(value))
+}
+
+// EnvRef reports whether value is a "${VAR}" reference to an environment
+// variable that a service config may read. Only OPEN_AI_SECRET_KEY and names
+// ending in _API_KEY are allowed, so a service config cannot pull other
+// runtime secrets (e.g. BEELZEBUB_CLOUD_AUTH_TOKEN) and send them to its host.
+func EnvRef(value string) (name string, ok bool) {
+	m := envRefPattern.FindStringSubmatch(strings.TrimSpace(value))
+	if m == nil {
+		return "", false
+	}
+	name = m[1]
+	if name == "OPEN_AI_SECRET_KEY" || strings.HasSuffix(name, "_API_KEY") {
+		return name, true
+	}
+	return "", false
 }

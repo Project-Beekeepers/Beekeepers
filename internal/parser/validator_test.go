@@ -202,6 +202,62 @@ func TestValidateCommandPluginNamesRemainExtensible(t *testing.T) {
 	}
 }
 
+func TestIsValidSeverity(t *testing.T) {
+	for _, severity := range []string{"", SeverityLow, SeverityMedium, SeverityHigh} {
+		assert.True(t, IsValidSeverity(severity), "%q should be accepted", severity)
+	}
+	for _, severity := range []string{"critical", "info", "HIGH", "High", " high", "high "} {
+		assert.False(t, IsValidSeverity(severity), "%q should be rejected", severity)
+	}
+}
+
+func TestValidateCommandSeverity(t *testing.T) {
+	tests := []struct {
+		name      string
+		severity  string
+		wantError bool
+	}{
+		{name: "omitted", severity: ""},
+		{name: "low", severity: SeverityLow},
+		{name: "medium", severity: SeverityMedium},
+		{name: "high", severity: SeverityHigh},
+		{name: "unknown level", severity: "critical", wantError: true},
+		{name: "wrong case", severity: "HIGH", wantError: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := makeService("test.yaml", "http", ":8080", []Command{{RegexStr: "^/admin$", Handler: "ok", Severity: tt.severity}})
+			issues := findIssues(Validate([]BeelzebubServiceConfiguration{svc}, nil), "test.yaml")
+
+			want := fmt.Sprintf("command[0] has invalid severity %q, must be one of: low, medium, high", tt.severity)
+			assert.Equal(t, tt.wantError, hasIssue(issues, LevelError, want), "issues: %v", issues)
+		})
+	}
+}
+
+func TestValidateFallbackCommandSeverity(t *testing.T) {
+	tests := []struct {
+		name      string
+		fallback  Command
+		wantError bool
+	}{
+		{name: "valid severity", fallback: Command{Handler: "not found", Severity: SeverityLow}},
+		{name: "invalid severity", fallback: Command{Handler: "not found", Severity: "urgent"}, wantError: true},
+		{name: "unused fallback is not checked", fallback: Command{Severity: "urgent"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := makeService("test.yaml", "http", ":8080", []Command{{RegexStr: "^/$", Handler: "ok"}})
+			svc.FallbackCommand = tt.fallback
+			issues := findIssues(Validate([]BeelzebubServiceConfiguration{svc}, nil), "test.yaml")
+
+			assert.Equal(t, tt.wantError, hasIssueContaining(issues, LevelError, "fallbackCommand has invalid severity"), "issues: %v", issues)
+		})
+	}
+}
+
 func TestValidateFallbackCommand(t *testing.T) {
 	RegisterServiceValidator(&SchemaValidator{})
 	defer ResetServiceValidators()
@@ -312,7 +368,56 @@ func TestValidateInlineSecretKey(t *testing.T) {
 	svc.Plugin.OpenAISecretKey = "sk-12345"
 	result := Validate([]BeelzebubServiceConfiguration{svc}, nil)
 	issues := findIssues(result, "test.yaml")
-	assert.True(t, hasIssue(issues, LevelWarning, "openAISecretKey is set inline in config — prefer using the OPEN_AI_SECRET_KEY environment variable to avoid exposing secrets in version control"))
+	assert.True(t, hasIssue(issues, LevelWarning, "openAISecretKey is set inline in config — prefer OPEN_AI_SECRET_KEY, or a \"${PROVIDER_API_KEY}\" reference for a custom host, to avoid exposing secrets in version control"))
+}
+
+func TestValidateEnvRefSecretKeyIsNotInline(t *testing.T) {
+	for _, ref := range []string{"${OPEN_AI_SECRET_KEY}", "${OPENROUTER_API_KEY}"} {
+		svc := makeService("test.yaml", "http", ":8080", []Command{
+			{RegexStr: "test", Plugin: "LLMHoneypot"},
+		})
+		svc.Plugin.OpenAISecretKey = ref
+		result := Validate([]BeelzebubServiceConfiguration{svc}, nil)
+		for _, issue := range findIssues(result, "test.yaml") {
+			assert.NotContains(t, issue.Message, "set inline", ref)
+		}
+	}
+}
+
+func TestValidateNonAllowlistedEnvRefSecretKey(t *testing.T) {
+	svc := makeService("test.yaml", "http", ":8080", []Command{
+		{RegexStr: "test", Plugin: "LLMHoneypot"},
+	})
+	svc.Plugin.OpenAISecretKey = "${GROQ_TOKEN}"
+	result := Validate([]BeelzebubServiceConfiguration{svc}, nil)
+	issues := findIssues(result, "test.yaml")
+	assert.True(t, hasIssue(issues, LevelWarning, `openAISecretKey "${GROQ_TOKEN}" is not expanded: only ${OPEN_AI_SECRET_KEY} and ${*_API_KEY} references are read from the environment, so this variable is never read`))
+	for _, issue := range issues {
+		assert.NotContains(t, issue.Message, "set inline")
+	}
+}
+
+func TestEnvRef(t *testing.T) {
+	tests := []struct {
+		value string
+		name  string
+		ok    bool
+	}{
+		{"${OPEN_AI_SECRET_KEY}", "OPEN_AI_SECRET_KEY", true},
+		{" ${OPENROUTER_API_KEY} ", "OPENROUTER_API_KEY", true},
+		{"${BEELZEBUB_CLOUD_AUTH_TOKEN}", "", false},
+		{"${BEELZEBUB_GITHUB_TOKEN}", "", false},
+		{"${AWS_SECRET_ACCESS_KEY}", "", false},
+		{"pre-${OPENROUTER_API_KEY}", "", false},
+		{"$OPENROUTER_API_KEY", "", false},
+		{"sk-literal", "", false},
+		{"", "", false},
+	}
+	for _, tt := range tests {
+		name, ok := EnvRef(tt.value)
+		assert.Equal(t, tt.ok, ok, tt.value)
+		assert.Equal(t, tt.name, name, tt.value)
+	}
 }
 
 func TestValidateDeadlineTimeout(t *testing.T) {
@@ -497,6 +602,22 @@ func TestValidateCore(t *testing.T) {
 		assert.True(t, hasIssue(result.Results[0].Issues, LevelError, "rabbitMQ is enabled but URI is empty"))
 	})
 
+	t.Run("mcp-deploy enabled without auth-token", func(t *testing.T) {
+		config := &BeelzebubCoreConfigurations{}
+		config.Core.MCPDeploy.Enabled = true
+		result := ValidateCore(config, "beelzebub.yaml")
+		assert.Equal(t, 1, result.TotalErrors)
+		assert.True(t, hasIssue(result.Results[0].Issues, LevelError, "mcp-deploy is enabled but auth-token is empty"))
+	})
+
+	t.Run("mcp-deploy enabled with auth-token", func(t *testing.T) {
+		config := &BeelzebubCoreConfigurations{}
+		config.Core.MCPDeploy.Enabled = true
+		config.Core.MCPDeploy.AuthToken = "s3cret"
+		result := ValidateCore(config, "beelzebub.yaml")
+		assert.Equal(t, 0, result.TotalErrors)
+	})
+
 	t.Run("rabbitmq enabled with empty URI", func(t *testing.T) {
 		config := &BeelzebubCoreConfigurations{}
 		config.Core.Tracings.RabbitMQ.Enabled = true
@@ -548,6 +669,7 @@ func TestValidateCore(t *testing.T) {
 
 	t.Run("prometheus all valid", func(t *testing.T) {
 		config := &BeelzebubCoreConfigurations{}
+		config.Core.Prometheus.Enabled = true
 		config.Core.Prometheus.Path = "/metrics"
 		config.Core.Prometheus.Port = ":9090"
 		result := ValidateCore(config, "beelzebub.yaml")
@@ -557,6 +679,7 @@ func TestValidateCore(t *testing.T) {
 
 	t.Run("prometheus path empty", func(t *testing.T) {
 		config := &BeelzebubCoreConfigurations{}
+		config.Core.Prometheus.Enabled = true
 		config.Core.Prometheus.Port = ":9090"
 		result := ValidateCore(config, "beelzebub.yaml")
 		assert.Equal(t, 1, result.TotalErrors)
@@ -565,6 +688,7 @@ func TestValidateCore(t *testing.T) {
 
 	t.Run("prometheus path missing leading slash", func(t *testing.T) {
 		config := &BeelzebubCoreConfigurations{}
+		config.Core.Prometheus.Enabled = true
 		config.Core.Prometheus.Path = "metrics"
 		config.Core.Prometheus.Port = ":9090"
 		result := ValidateCore(config, "beelzebub.yaml")
@@ -574,6 +698,7 @@ func TestValidateCore(t *testing.T) {
 
 	t.Run("prometheus port empty", func(t *testing.T) {
 		config := &BeelzebubCoreConfigurations{}
+		config.Core.Prometheus.Enabled = true
 		config.Core.Prometheus.Path = "/metrics"
 		result := ValidateCore(config, "beelzebub.yaml")
 		assert.Equal(t, 1, result.TotalErrors)
@@ -588,8 +713,16 @@ func TestValidateCore(t *testing.T) {
 		assert.Equal(t, 0, result.TotalErrors)
 	})
 
-	t.Run("prometheus path empty and port empty", func(t *testing.T) {
+	t.Run("prometheus enabled with path and port empty", func(t *testing.T) {
 		config := &BeelzebubCoreConfigurations{}
+		config.Core.Prometheus.Enabled = true
+		result := ValidateCore(config, "beelzebub.yaml")
+		assert.Equal(t, 2, result.TotalErrors)
+	})
+
+	t.Run("prometheus disabled ignores inactive settings", func(t *testing.T) {
+		config := &BeelzebubCoreConfigurations{}
+		config.Core.Prometheus.Path = "invalid-path"
 		result := ValidateCore(config, "beelzebub.yaml")
 		assert.Equal(t, 0, result.TotalErrors)
 	})
